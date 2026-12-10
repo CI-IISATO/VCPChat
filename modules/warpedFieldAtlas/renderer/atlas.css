@@ -104,6 +104,9 @@
 /* 缩略图：放大到看不全整圈时出现在左上角（右边已经有侧栏，不再往右边放）。 */
 .wa-stage canvas.wa-mini { inset: 14px auto auto 14px; width: 172px; height: 172px; background: var(--wa-ink-1); border: 1px solid var(--wa-line); }
 .wa-stage canvas.wa-mini[hidden] { display: none; }
+/* 按住 Shift 拖动时拉出来的放大框。 */
+.wa-zoom-box { position: absolute; pointer-events: none; border: 1px solid var(--wa-text-2); background: color-mix(in srgb, var(--wa-text) 10%, transparent); }
+.wa-zoom-box[hidden] { display: none; }
 /* keep reading notes outside the plot, including in narrow windows. */
 .wa-plot-column { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-width: 0; min-height: 0; }
 .wa-plate { display: flex; align-items: baseline; gap: 12px; padding: 7px 16px; border-top: 1px solid var(--wa-line-soft); }

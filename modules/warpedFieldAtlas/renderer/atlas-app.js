@@ -11,7 +11,7 @@ const FLAG_SHELL = 4;
 const KIND_NAME = { tag: 'Tag 场', chunk: 'Chunk 场' };
 const PLATE = { tag: 'PLATE I', chunk: 'PLATE II', query: 'PLATE III' };
 const NOTE = {
-    panorama: '半径取自训练快照；沿圆周按近邻排布，角度差不代表距离。',
+    panorama: '半径取自训练快照；沿圆周按近邻排布，角度差不代表距离。右键拖动可平移，按住 Shift 拖动可框选放大。',
     query: '横轴是与查询方向的夹角，纵轴是节点半径；同一条虚线上的点到查询等距。',
 };
 const FOCUS_SHARE = 0.7;      // 展开的话题团占整圈的比例
@@ -1340,8 +1340,11 @@ export function mountAtlas(container, source, options = {}) {
     }
 
     // ---------- 指针 ----------
-    let drag = null;
-    let hover = null;         // 指针下面的节点（下标），没有就是 null
+    let drag = null;          // 正在进行的拖动 { mode: normal | pan | box | cancelled, id, x, y, moved, lastX, lastY }
+    const zoomBox = el(doc, 'div', 'wa-zoom-box');
+    zoomBox.hidden = true;
+    stage.append(zoomBox);
+    let hover = null;        // 指针下面的节点（下标），没有就是 null
     let hoverGroup = null;    // 指针指着的话题团（弧或名称），没有就是 null
     let groupBoxes = [];      // 这一帧画出来的话题团名称各占的框
     function setHover(index, group = null) {
@@ -1393,17 +1396,51 @@ export function mountAtlas(container, source, options = {}) {
         const rect = canvas.getBoundingClientRect();
         return [event.clientX - rect.left, event.clientY - rect.top];
     }
+    /** 全景图里的三种拖动：左键照旧（点选，拖动平移），右键只平移，按住 Shift 的左键拉框放大。查询视图只有左键。 */
     function onDown(event) {
-        if (event.button !== 0 || !field()) return;
+        if (drag || !field()) return;
+        const panorama = state.view === 'panorama';
+        if (event.button !== 0 && !(panorama && event.button === 2)) return;
+        const mode = event.button === 2 ? 'pan' : panorama && event.shiftKey ? 'box' : 'normal';
         const [x, y] = point(event);
-        drag = { x, y, moved: false, lastX: x, lastY: y };
+        drag = { mode, id: event.pointerId, x, y, moved: false, lastX: x, lastY: y };
         canvas.setPointerCapture(event.pointerId);
+    }
+    /** 拖动收场：松开、被系统打断、窗口失去焦点都走这里，框和指针捕获一起清掉。 */
+    function clearDrag() {
+        const id = drag?.id;
+        drag = null;
+        zoomBox.hidden = true;
+        if (id != null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    }
+    /** 从按下的地方拉到这一点的框，限制在画面以内。 */
+    function boxAt(x, y) {
+        x = Math.max(0, Math.min(size.width, x));
+        y = Math.max(0, Math.min(size.height, y));
+        return { left: Math.min(x, drag.x), top: Math.min(y, drag.y), width: Math.abs(x - drag.x), height: Math.abs(y - drag.y) };
+    }
+    /** 拉框途中按下右键：这次不放大，松开左键后画面不变。 */
+    function cancelBox(event) {
+        if (drag?.mode !== 'box' || event.button !== 2) return;
+        event.preventDefault();
+        drag.mode = 'cancelled';
+        zoomBox.hidden = true;
     }
     function onMove(event) {
         const [x, y] = point(event);
         if (!drag) {
             const node = nearest(x, y);
             setHover(node ? node.index : null, node ? null : groupAt(x, y));
+            return;
+        }
+        if (event.pointerId !== drag.id || drag.mode === 'cancelled') return;
+        if (drag.mode === 'box') {
+            if (event.buttons & 2) { drag.mode = 'cancelled'; zoomBox.hidden = true; return; }
+            const box = boxAt(x, y);
+            zoomBox.hidden = box.width < 4 || box.height < 4;
+            if (!zoomBox.hidden) {
+                for (const [key, value] of Object.entries(box)) zoomBox.style[key] = `${value}px`;
+            }
             return;
         }
         if (!drag.moved && Math.hypot(x - drag.x, y - drag.y) < 4) return;
@@ -1426,11 +1463,21 @@ export function mountAtlas(container, source, options = {}) {
         schedule();
     }
     function onUp(event) {
-        if (!drag) return;
-        const wasDrag = drag.moved;
-        drag = null;
-        if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-        if (wasDrag) return;
+        if (!drag || event.pointerId !== drag.id) return;
+        const { mode, moved } = drag;
+        const box = mode === 'box' ? boxAt(...point(event)) : null;
+        clearDrag();
+        if (box && event.button === 0 && state.view === 'panorama' && box.width >= 8 && box.height >= 8) {
+            // 放大到框住的范围刚好撑满画面（留一点边），框的中心移到画面中心。
+            const cx = box.left + box.width / 2;
+            const cy = box.top + box.height / 2;
+            zoomAt(cx, cy, Math.max(1, 0.94 * Math.min(size.width / box.width, size.height / box.height)));
+            const cam = camera();
+            cam.x += size.width / 2 - cx;
+            cam.y += size.height / 2 - cy;
+            schedule();
+        }
+        if (mode !== 'normal' || moved || event.button !== 0) return;
         const [x, y] = point(event);
         const f = field();
         const close = f ? around(x, y) : [];
@@ -1993,7 +2040,13 @@ export function mountAtlas(container, source, options = {}) {
     canvas.addEventListener('pointerdown', onDown);
     canvas.addEventListener('pointermove', onMove);
     canvas.addEventListener('pointerup', onUp);
-    canvas.addEventListener('pointercancel', () => { drag = null; });
+    // 已经按着一个键时，再按第二个键不一定再派发 pointerdown，所以拉框途中的右键从 mousedown 里认。
+    canvas.addEventListener('mousedown', cancelBox);
+    // 全景图里右键用来平移，不弹出菜单。
+    canvas.addEventListener('contextmenu', event => { if (state.view === 'panorama') event.preventDefault(); });
+    canvas.addEventListener('pointercancel', clearDrag);
+    canvas.addEventListener('lostpointercapture', clearDrag);
+    win.addEventListener('blur', clearDrag);
     canvas.addEventListener('pointerleave', () => setHover(null));
     canvas.addEventListener('wheel', onWheel, { passive: false });
     mini.addEventListener('pointerdown', onMiniDown);
@@ -2024,6 +2077,8 @@ export function mountAtlas(container, source, options = {}) {
         dispose() {
             disposed = true;
             if (frame) win.cancelAnimationFrame(frame);
+            clearDrag();
+            win.removeEventListener('blur', clearDrag);
             observer.disconnect();
             doc.fonts?.removeEventListener?.('loadingdone', onFontsLoaded);
             doc.removeEventListener('pointerdown', onDocumentDown);
