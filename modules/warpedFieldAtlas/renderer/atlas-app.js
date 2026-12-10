@@ -76,6 +76,8 @@ export function mountAtlas(container, source, options = {}) {
     const body = el(doc, 'div', 'wa-body');
     const stage = el(doc, 'div', 'wa-stage');
     const canvas = el(doc, 'canvas');
+    // 指针下面那个节点的圈和名称单独画在上面这一层：指针移动时只重画这一层，下面几万个点的底图不动。
+    const hoverCanvas = el(doc, 'canvas', 'wa-hover-layer');
     // 缩略图：全景图放大到看不全整圈时出现在左上角，框出当前看到的范围，在上面拖动就移动画面。
     const mini = el(doc, 'canvas', 'wa-mini');
     mini.hidden = true;
@@ -87,7 +89,7 @@ export function mountAtlas(container, source, options = {}) {
     message.hidden = true;
     // measure only the drawing stage; its caption belongs below the canvas.
     const plotColumn = el(doc, 'div', 'wa-plot-column');
-    stage.append(canvas, mini, message);
+    stage.append(canvas, hoverCanvas, mini, message);
     plotColumn.append(stage, plate);
     const side = el(doc, 'aside', 'wa-side');
     body.append(plotColumn, side);
@@ -127,24 +129,63 @@ export function mountAtlas(container, source, options = {}) {
     let frame = 0;
     let size = { width: 0, height: 0, ratio: 1 };
     // 这一帧画出来的节点（点选和指针高亮用）。节点上到十万个时每帧新建十万个对象太慢，所以用三条定长数组。
+    // 找指针附近的节点不逐个比：画面按 GRID_CELL 像素分格，每格一条链（gridHead 是格里最后放进去的，gridNext 接着往前），只看指针周围几格。
+    const GRID_CELL = 24;
     let hitIndex = new Int32Array(0);
     let hitX = new Float32Array(0);
     let hitY = new Float32Array(0);
+    let gridNext = new Int32Array(0);
+    let gridHead = new Int32Array(0);
+    let gridColumns = 0;
+    let gridLines = 0;
     let hitCount = 0;
     function resetHits(capacity) {
         if (hitIndex.length < capacity) {
             hitIndex = new Int32Array(capacity);
             hitX = new Float32Array(capacity);
             hitY = new Float32Array(capacity);
+            gridNext = new Int32Array(capacity);
         }
+        gridColumns = Math.max(1, Math.ceil(size.width / GRID_CELL) + 1);
+        gridLines = Math.max(1, Math.ceil(size.height / GRID_CELL) + 1);
+        if (gridHead.length !== gridColumns * gridLines) gridHead = new Int32Array(gridColumns * gridLines);
+        gridHead.fill(-1);
         hitCount = 0;
     }
     function addHit(index, x, y) {
-        hitIndex[hitCount] = index;
-        hitX[hitCount] = x;
-        hitY[hitCount] = y;
-        hitCount += 1;
+        const slot = hitCount;
+        hitIndex[slot] = index;
+        hitX[slot] = x;
+        hitY[slot] = y;
+        const column = Math.floor(x / GRID_CELL);
+        const line = Math.floor(y / GRID_CELL);
+        if (column >= 0 && column < gridColumns && line >= 0 && line < gridLines) {
+            const cell = line * gridColumns + column;
+            gridNext[slot] = gridHead[cell];
+            gridHead[cell] = slot;
+        } else {
+            gridNext[slot] = -1;       // 画在画面外一点的节点：不进格子，指针也够不着
+        }
+        hitCount = slot + 1;
     }
+    /** 指针周围 limit 像素以内的节点逐个交给 visit(槽位, 距离的平方)。 */
+    function eachHitNear(x, y, limit, visit) {
+        if (!hitCount) return;
+        const reach = Math.ceil(limit / GRID_CELL);
+        const column = Math.floor(x / GRID_CELL);
+        const line = Math.floor(y / GRID_CELL);
+        const limitSquared = limit * limit;
+        for (let gy = Math.max(0, line - reach); gy <= Math.min(gridLines - 1, line + reach); gy++) {
+            for (let gx = Math.max(0, column - reach); gx <= Math.min(gridColumns - 1, column + reach); gx++) {
+                for (let k = gridHead[gy * gridColumns + gx]; k !== -1; k = gridNext[k]) {
+                    const d = (hitX[k] - x) ** 2 + (hitY[k] - y) ** 2;
+                    if (d <= limitSquared) visit(k, d);
+                }
+            }
+        }
+    }
+    // 这一帧底图上已经标了名称的节点：指针指到它们时只套圈，不再叠一遍名称。
+    const named = new Set();
     let requestToken = 0;
 
     const field = () => state.fields[state.kind];
@@ -521,6 +562,8 @@ export function mountAtlas(container, source, options = {}) {
         size = { width, height, ratio };
         canvas.width = Math.round(width * ratio);
         canvas.height = Math.round(height * ratio);
+        hoverCanvas.width = canvas.width;
+        hoverCanvas.height = canvas.height;
         if (!first) {
             // 尺寸变了：没动过镜头的重新适配，动过的保持中心。
             for (const kind of Object.keys(state.camera)) {
@@ -635,15 +678,19 @@ export function mountAtlas(container, source, options = {}) {
         const f = field();
         resetHits(f ? f.count : 0);
         groupBoxes = [];
+        named.clear();
         if (!f || state.view !== 'panorama') mini.hidden = true;
-        if (!f) return;
-        stepMotion(f);
-        if (state.view === 'query') {
-            if (query()) drawQuery(ctx, f, query());
-            else showMessage(state.available[state.kind]?.available === false ? state.available[state.kind].reason : (state.messages ? '在全景图里点选一个节点再按“以此为查询”，或者在右边选一条对话消息。' : '先在全景图里点选一个节点，再按“以此为查询”。'));
-        } else {
-            drawPanorama(ctx, f);
+        if (f) {
+            stepMotion(f);
+            if (state.view === 'query') {
+                if (query()) drawQuery(ctx, f, query());
+                else showMessage(state.available[state.kind]?.available === false ? state.available[state.kind].reason : (state.messages ? '在全景图里点选一个节点再按“以此为查询”，或者在右边选一条对话消息。' : '先在全景图里点选一个节点，再按“以此为查询”。'));
+            } else {
+                drawPanorama(ctx, f);
+            }
         }
+        // 底图变了（镜头、选择、展开），指针下面的圈和名称跟着重画到新位置。
+        drawHoverOverlay();
     }
 
     /** 选中节点要画的连线：[{ index, weight }]，weight 归一到 0–1；导航图的线不分粗细。 */
@@ -822,6 +869,7 @@ export function mountAtlas(container, source, options = {}) {
         const crowd = Math.sqrt(12000 / Math.max(12000, f.count));
         const thin = Math.min(1, Math.max(0.5, crowd) * Math.max(1, zoom));
         const fade = Math.min(1, Math.max(0.4, crowd) * Math.max(1, zoom));
+        dotScale = { grow, thin };
         const radiusOf = i => {
             const q = f.quantile ? f.quantile[i] : 0.5;
             return (q >= 0.9 ? 2.3 : q >= 0.6 ? 1.7 : 1.25) * grow * thin;
@@ -933,25 +981,10 @@ export function mountAtlas(container, source, options = {}) {
             dot(ctx, x, y, 9.5);
             ctx.stroke();
             label.reserve(x, y, 10);
-            if (hover !== picked) label.place(f.labels[picked], x, y, { fill: color.text, fontSpec: font(12.5, 600), gap: 14, force: true, maxWidth: 280 });
+            label.place(f.labels[picked], x, y, { fill: color.text, fontSpec: font(12.5, 600), gap: 14, force: true, maxWidth: 280 });
+            named.add(picked);
         }
-        // 指针下面的节点：亮起来并套一圈，表示现在点下去选中的是它。
-        if (hover != null && hover !== picked && hover < f.count) {
-            const x = sx(f.wx[hover]);
-            const y = sy(f.wy[hover]);
-            const r = radiusOf(hover);
-            const flags = f.flags[hover];
-            // 有记号的节点，圈套在记号外面。
-            const reach = state.marks.entry && flags & FLAG_ENTRY ? r + 4.4 * grow + 4
-                : state.marks.direction && flags & FLAG_DIRECTION ? r + 3.8 * grow + 3 : r + 5;
-            ctx.fillStyle = color.text;
-            dot(ctx, x, y, r + 0.8);
-            ctx.fill();
-            ctx.strokeStyle = color.text;
-            ctx.lineWidth = 1.2;
-            dot(ctx, x, y, reach);
-            ctx.stroke();
-        }
+        // 指针下面的节点画在上面那一层，见 drawHoverOverlay。
 
         // 名称：话题团 → 连着的节点 → 放大或展开以后按里圈优先。
         for (const item of groupLabels) {
@@ -967,8 +1000,7 @@ export function mountAtlas(container, source, options = {}) {
         if (links.length) {
             const ordered = links.slice().sort((a, b) => b.weight - a.weight || f.radius[a.index] - f.radius[b.index]);
             for (const link of ordered.slice(0, 40)) {
-                if (link.index === hover) continue;
-                label.place(f.labels[link.index], sx(f.wx[link.index]), sy(f.wy[link.index]), { fill: color.text });
+                if (label.place(f.labels[link.index], sx(f.wx[link.index]), sy(f.wy[link.index]), { fill: color.text })) named.add(link.index);
             }
         }
         if ((zoom >= 1.7 || focused != null) && !dimOthers) {
@@ -978,18 +1010,13 @@ export function mountAtlas(container, source, options = {}) {
             let tried = 0;
             for (const i of f.byRadius) {
                 if (placed >= budget || tried >= budget * 8) break;
-                if (i === hover) continue;
                 if (zoom < 1.7 && f.group[i] !== focused) continue;
                 const x = sx(f.wx[i]);
                 const y = sy(f.wy[i]);
                 if (x < 0 || y < 0 || x > size.width || y > size.height) continue;
                 tried++;
-                if (label.place(f.labels[i], x, y, { width: labelWidth(ctx, f, i) })) placed++;
+                if (label.place(f.labels[i], x, y, { width: labelWidth(ctx, f, i) })) { placed++; named.add(i); }
             }
-        }
-        if (hover != null && hover < f.count) {
-            drawHoverName(ctx, label, f.labels[hover], sx(f.wx[hover]), sy(f.wy[hover]),
-                { left: 0, right: size.width, top: 0, bottom: size.height });
         }
         if (relationPreview != null && picked != null && linked.has(relationPreview)) {
             const x = sx(f.wx[relationPreview]), y = sy(f.wy[relationPreview]);
@@ -1127,13 +1154,21 @@ export function mountAtlas(container, source, options = {}) {
         return 30;
     }
 
-    function drawQuery(ctx, f, q) {
+    /** 查询视图现在的图框，以及夹角、半径到画面坐标的换算。 */
+    function queryAxes(f) {
         const slice = currentSlice();
         const box = slice || plotBox();
         const [from, to] = queryWindow();
         const [inner, outer] = f.radiusRange;
         const X = slice?.X || (theta => box.left + (theta - from) / (to - from) * (box.right - box.left));
         const Y = slice?.Y || (radius => box.bottom - (radius - (inner - 0.02)) / (outer - inner + 0.04) * (box.bottom - box.top));
+        return { box, X, Y };
+    }
+
+    function drawQuery(ctx, f, q) {
+        const { box, X, Y } = queryAxes(f);
+        const [from, to] = queryWindow();
+        const [inner, outer] = f.radiusRange;
         const chosen = state.selected && state.selected.kind === state.kind ? state.selected.index : null;
         const picked = chosen === q.query.index ? null : chosen;
 
@@ -1304,43 +1339,96 @@ export function mountAtlas(container, source, options = {}) {
                 ctx.stroke();
             }
         }
-        // 指针下面的节点：亮起来并套一圈。
-        if (hover != null && hover !== picked && hover !== q.query.index && q.distance[hover] != null) {
-            const x = X(q.theta[hover]);
-            const y = Y(f.radius[hover]);
-            const small = q.distanceRank[hover] > 40 && q.cosineRank[hover] > k;
-            if (small) {
-                ctx.fillStyle = color.text;
-                dot(ctx, x, y, 2.6);
-                ctx.fill();
-            }
-            ctx.strokeStyle = color.text;
-            ctx.lineWidth = 1.2;
-            dot(ctx, x, y, small ? 6.5 : 8.5);
-            ctx.stroke();
-        }
+        // 指针下面的节点画在上面那一层，见 drawHoverOverlay。
         for (const tag of tags) {
             label.place(tag.text, tag.x, tag.y, { fill: tag.main ? color.mark : color.umber, fontSpec: font(11.5), gap: 5 });
         }
-        if (picked != null && q.distance[picked] != null) {
-            if (picked !== hover) label.place(f.labels[picked], X(q.theta[picked]), Y(f.radius[picked]), { fill: color.text, fontSpec: font(12.5, 600), gap: 13, maxWidth: 260 });
-        }
+        const name = (i, options) => { if (label.place(f.labels[i], X(q.theta[i]), Y(f.radius[i]), options)) named.add(i); };
+        if (picked != null && q.distance[picked] != null) name(picked, { fill: color.text, fontSpec: font(12.5, 600), gap: 13, maxWidth: 260 });
         for (const i of q.byDistance.slice(0, k)) {
-            if (i === picked || i === hover) continue;
-            label.place(f.labels[i], X(q.theta[i]), Y(f.radius[i]), { fill: color.text, fontSpec: font(11.5), gap: 9 });
+            if (i !== picked) name(i, { fill: color.text, fontSpec: font(11.5), gap: 9 });
         }
         for (const i of q.byCosine.slice(0, k)) {
-            if (q.distanceRank[i] <= k || i === picked || i === hover) continue;
-            label.place(f.labels[i], X(q.theta[i]), Y(f.radius[i]), { fill: color.text2, fontSpec: font(11.5), gap: 9 });
-        }
-        if (hover != null && q.distance[hover] != null) {
-            drawHoverName(ctx, label, f.labels[hover], X(q.theta[hover]), Y(f.radius[hover]), box);
+            if (q.distanceRank[i] > k && i !== picked) name(i, { fill: color.text2, fontSpec: font(11.5), gap: 9 });
         }
         ctx.restore();
     }
 
+    // ---------- 指针下面的节点 ----------
+    let dotScale = { grow: 1, thin: 1 };      // 全景图这一帧节点大小的两个倍数，见 drawPanorama
+    /** 指针下面的节点：亮起来并套一圈，表示现在点下去选中的是它；底图上没有标名称的，在旁边标出名称。只画在上面那一层。 */
+    function drawHoverOverlay() {
+        if (disposed || !size.width) return;
+        const ctx = hoverCanvas.getContext('2d');
+        ctx.setTransform(size.ratio, 0, 0, size.ratio, 0, 0);
+        ctx.clearRect(0, 0, size.width, size.height);
+        const f = field();
+        if (!f || hover == null || hover >= f.count) return;
+        const shownSelected = shownSelection();
+        // 选中的节点自己已经有圈，不再套一层。
+        const picked = Boolean(shownSelected) && shownSelected.kind === state.kind && shownSelected.index === hover;
+        let x, y, bounds, core, ring;
+        if (state.view === 'query') {
+            const q = query();
+            if (!q || hover === q.query.index || q.distance[hover] == null) return;
+            const { box, X, Y } = queryAxes(f);
+            x = X(q.theta[hover]);
+            y = Y(f.radius[hover]);
+            if (x < box.left || x > box.right || y < box.top || y > box.bottom) return;
+            const small = q.distanceRank[hover] > 40 && q.cosineRank[hover] > state.k;
+            core = small ? 2.6 : 0;
+            ring = small ? 6.5 : 8.5;
+            bounds = box;
+        } else {
+            const cam = camera();
+            x = cam.x + f.wx[hover] * cam.scale;
+            y = cam.y + f.wy[hover] * cam.scale;
+            if (x < -12 || y < -12 || x > size.width + 12 || y > size.height + 12) return;
+            const { grow, thin } = dotScale;
+            const quantile = f.quantile ? f.quantile[hover] : 0.5;
+            const r = (quantile >= 0.9 ? 2.3 : quantile >= 0.6 ? 1.7 : 1.25) * grow * thin;
+            const flags = f.flags[hover];
+            core = r + 0.8;
+            // 有记号的节点，圈套在记号外面。
+            ring = state.marks.entry && flags & FLAG_ENTRY ? r + 4.4 * grow + 4
+                : state.marks.direction && flags & FLAG_DIRECTION ? r + 3.8 * grow + 3 : r + 5;
+            bounds = { left: 0, right: size.width, top: 0, bottom: size.height };
+        }
+        if (!picked) {
+            if (core) {
+                ctx.fillStyle = color.text;
+                dot(ctx, x, y, core);
+                ctx.fill();
+            }
+            ctx.strokeStyle = color.text;
+            ctx.lineWidth = 1.2;
+            dot(ctx, x, y, ring);
+            ctx.stroke();
+        }
+        const text = f.labels[hover];
+        if (!text || named.has(hover)) return;
+        // 名称先放右边，放不下放左边，不出图框；太长的从末尾截短。
+        const left = bounds.left + 4;
+        const right = bounds.right - 4;
+        ctx.font = font(12.5, 600);
+        const maxWidth = Math.min(280, Math.max(1, right - left));
+        let shown = text;
+        let width = ctx.measureText(shown).width;
+        while (width > maxWidth && shown.length > 2) { shown = shown.slice(0, -1); width = ctx.measureText(shown).width; }
+        const start = Math.max(left, Math.min(right - width, x + 12 + width <= right ? x + 12 : x - 12 - width));
+        const middle = Math.max(bounds.top + 9, Math.min(bounds.bottom - 9, y));
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = color.ink;
+        ctx.strokeText(shown, start, middle);
+        ctx.fillStyle = color.text;
+        ctx.fillText(shown, start, middle);
+    }
+
     // ---------- 指针 ----------
-    let drag = null;          // 正在进行的拖动 { mode: normal | pan | box | cancelled, id, x, y, moved, lastX, lastY }
+    let drag = null;         // 正在进行的拖动 { mode: normal | pan | box | cancelled, id, x, y, moved, lastX, lastY }
     const zoomBox = el(doc, 'div', 'wa-zoom-box');
     zoomBox.hidden = true;
     stage.append(zoomBox);
@@ -1349,30 +1437,49 @@ export function mountAtlas(container, source, options = {}) {
     let groupBoxes = [];      // 这一帧画出来的话题团名称各占的框
     function setHover(index, group = null) {
         if (index === hover && group === hoverGroup) return;
+        const groupChanged = group !== hoverGroup;
         hover = index;
         hoverGroup = group;
-        schedule();
+        // 话题团的弧和名称画在底图上，指着的团变了要重画底图；只是换了节点，重画上面那一层就够。
+        if (groupChanged) schedule();
+        else drawHoverOverlay();
+    }
+    // 指针移动得比画面刷新快：一帧里只按最后的位置找一次节点。
+    let hoverFrame = 0;
+    let hoverPoint = null;
+    function trackHover(x, y) {
+        hoverPoint = [x, y];
+        if (hoverFrame) return;
+        hoverFrame = win.requestAnimationFrame(() => {
+            hoverFrame = 0;
+            if (!hoverPoint || drag || disposed) return;
+            const [px, py] = hoverPoint;
+            hoverPoint = null;
+            const node = nearest(px, py);
+            setHover(node ? node.index : null, node ? null : groupAt(px, py));
+        });
+    }
+    function dropHover() {
+        hoverPoint = null;
+        if (hoverFrame) { win.cancelAnimationFrame(hoverFrame); hoverFrame = 0; }
+        setHover(null);
     }
     function nearest(x, y, limit = NEAR) {
         let best = null;
-        let bestDistance = limit * limit;
-        for (let k = 0; k < hitCount; k++) {
-            const d = (hitX[k] - x) ** 2 + (hitY[k] - y) ** 2;
+        let bestDistance = Infinity;
+        eachHitNear(x, y, limit, (k, d) => {
             // equal-distance hits must agree with the first click candidate.
-            if (d < bestDistance || (d === bestDistance && (best == null || hitIndex[k] < hitIndex[best]))) {
+            if (d < bestDistance || (d === bestDistance && hitIndex[k] < hitIndex[best])) {
                 best = k;
                 bestDistance = d;
             }
-        }
+        });
         return best == null ? null : { index: hitIndex[best], x: hitX[best], y: hitY[best] };
     }
     /** 这一点附近的全部节点，由近到远。 */
     function around(x, y, limit = NEAR) {
         const found = [];
-        for (let k = 0; k < hitCount; k++) {
-            const d = (hitX[k] - x) ** 2 + (hitY[k] - y) ** 2;
-            if (d <= limit * limit) found.push([d, hitIndex[k]]);
-        }
+        eachHitNear(x, y, limit, (k, d) => { found.push([d, hitIndex[k]]); });
         return found.sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(item => item[1]);
     }
     /** 全景图上这一点指着哪个话题团：它的名称，或者它在环外的那段弧。 */
@@ -1428,11 +1535,7 @@ export function mountAtlas(container, source, options = {}) {
     }
     function onMove(event) {
         const [x, y] = point(event);
-        if (!drag) {
-            const node = nearest(x, y);
-            setHover(node ? node.index : null, node ? null : groupAt(x, y));
-            return;
-        }
+        if (!drag) { trackHover(x, y); return; }
         if (event.pointerId !== drag.id || drag.mode === 'cancelled') return;
         if (drag.mode === 'box') {
             if (event.buttons & 2) { drag.mode = 'cancelled'; zoomBox.hidden = true; return; }
@@ -2047,7 +2150,7 @@ export function mountAtlas(container, source, options = {}) {
     canvas.addEventListener('pointercancel', clearDrag);
     canvas.addEventListener('lostpointercapture', clearDrag);
     win.addEventListener('blur', clearDrag);
-    canvas.addEventListener('pointerleave', () => setHover(null));
+    canvas.addEventListener('pointerleave', dropHover);
     canvas.addEventListener('wheel', onWheel, { passive: false });
     mini.addEventListener('pointerdown', onMiniDown);
     mini.addEventListener('pointermove', onMiniMove);
@@ -2077,6 +2180,7 @@ export function mountAtlas(container, source, options = {}) {
         dispose() {
             disposed = true;
             if (frame) win.cancelAnimationFrame(frame);
+            if (hoverFrame) win.cancelAnimationFrame(hoverFrame);
             clearDrag();
             win.removeEventListener('blur', clearDrag);
             observer.disconnect();
