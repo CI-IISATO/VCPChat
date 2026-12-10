@@ -293,9 +293,11 @@ export function mountAtlas(container, source, options = {}) {
 
     async function switchKind(kind, keepSelection = false) {
         if (kind === state.kind && state.fields[kind]) return;
+        // 换场时还没回来的节点详情作废，不让它落到另一个场里。
+        if (!keepSelection) requestToken++;
         if (state.available[kind] && !state.available[kind].available) {
             state.kind = kind;
-            if (!keepSelection) { state.selected = null; state.detail = null; state.nearby = null; }
+            if (!keepSelection) { holdSelection = null; state.selected = null; state.detail = null; state.nearby = null; }
             renderHead();
             renderSide();
             showMessage(state.available[kind].reason);
@@ -303,7 +305,7 @@ export function mountAtlas(container, source, options = {}) {
             return;
         }
         state.kind = kind;
-        if (!keepSelection) { state.selected = null; state.detail = null; state.nearby = null; }
+        if (!keepSelection) { holdSelection = null; state.selected = null; state.detail = null; state.nearby = null; }
         renderHead();
         try {
             await loadField(kind);
@@ -326,21 +328,33 @@ export function mountAtlas(container, source, options = {}) {
     }
 
     /** nearby：这次是在图上点出来的，点的地方附近还有哪些节点；keepNearby：从那张候选表里挑的，表留着。 */
+    // 详情还没取回来的这段时间，图和右侧栏继续显示上一次已经画出来的选择（可以是“没有选中”），
+    // 等详情到了一次换过去，中间不闪“正在读取”，也不闪一下没有连线的画面。
+    let holdSelection = null;
+    const shownSelection = () => (holdSelection ? holdSelection.selected : state.selected);
+
     async function select(kind, target, { center = false, nearby = null, keepNearby = false } = {}) {
         const mine = ++requestToken;
+        const previous = shownSelection();
+        const keepDetail = previous?.kind === kind && Boolean(state.detail) && !state.detail.failed;
         if (kind !== state.kind) await switchKind(kind, true);
+        if (mine !== requestToken || disposed) return;
         if (!keepNearby) state.nearby = nearby;
         state.selected = { kind, index: target.index ?? null, id: target.id, outside: target.index == null };
-        state.detail = null;
-        if (center && target.index != null && state.view === 'panorama') reveal(target.index, center === 'always');
-        renderSide();
-        schedule();
+        holdSelection = { selected: keepDetail ? previous : null };
+        if (!keepDetail) state.detail = null;
+        if (center && target.index != null && state.view === 'panorama') {
+            reveal(target.index, center === 'always');
+            schedule();
+        }
         try {
             const detail = await source.get(`/field/${kind}/node/${target.id}`);
             if (mine !== requestToken || disposed) return;
+            holdSelection = null;
             state.detail = detail;
         } catch (error) {
             if (mine !== requestToken) return;
+            holdSelection = null;
             state.detail = { failed: error.message };
         }
         renderSide();
@@ -349,6 +363,7 @@ export function mountAtlas(container, source, options = {}) {
 
     function clearSelection() {
         requestToken++;
+        holdSelection = null;
         state.selected = null;
         state.detail = null;
         state.nearby = null;
@@ -598,7 +613,8 @@ export function mountAtlas(container, source, options = {}) {
     /** 选中节点要画的连线：[{ index, weight }]，weight 归一到 0–1；导航图的线不分粗细。 */
     function activeLinks(f) {
         const d = state.detail;
-        if (!d || d.failed || !state.selected || state.selected.kind !== state.kind || !d.inField) return [];
+        const shown = shownSelection();
+        if (!d || d.failed || !shown || shown.kind !== state.kind || !d.inField) return [];
         if (state.kind === 'tag' && state.lines === 'river' && d.river) {
             const merged = new Map();
             for (const row of [...d.river.incoming, ...d.river.outgoing]) {
@@ -701,7 +717,8 @@ export function mountAtlas(container, source, options = {}) {
 
         const links = activeLinks(f);
         const linked = new Map(links.map(link => [link.index, link.weight]));
-        const picked = state.selected && state.selected.kind === state.kind ? state.selected.index : null;
+        const shownSelected = shownSelection();
+        const picked = shownSelected && shownSelected.kind === state.kind ? shownSelected.index : null;
         const dimOthers = picked != null && links.length > 0;
         const focused = state.focus[state.kind] ?? null;
         const label = labeler(ctx);
@@ -1894,7 +1911,8 @@ export function mountAtlas(container, source, options = {}) {
         const f = field();
         if (!f) { replaceSide(); return; }
         if (state.view === 'query' && query()) { renderQuerySide(f, query()); return; }
-        if (state.view === 'query' && (!state.selected || state.selected.kind !== state.kind)) {
+        const shown = shownSelection();
+        if (state.view === 'query' && (!shown || shown.kind !== state.kind)) {
             const hint = section('查询');
             hint.append(el(doc, 'div', 'wa-note', state.messages
                 ? '在全景图里点选一个节点再按“以此为查询”，或者在下面选一条对话消息。'
@@ -1902,7 +1920,7 @@ export function mountAtlas(container, source, options = {}) {
             replaceSide(hint, ...(state.messages ? [messagePicker()] : []));
             return;
         }
-        if (!state.selected || state.selected.kind !== state.kind) { renderOverview(f); return; }
+        if (!shown || shown.kind !== state.kind) { renderOverview(f); return; }
         const d = state.detail;
         if (!d) { replaceSide(el(doc, 'div', 'wa-note', '正在读取'), ...candidates(f)); return; }
         if (d.failed) { replaceSide(el(doc, 'div', 'wa-note', d.failed), ...candidates(f)); return; }
