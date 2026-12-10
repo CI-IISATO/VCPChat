@@ -1586,7 +1586,7 @@ export function mountAtlas(container, source, options = {}) {
             ['向量维数', String(f.snapshot.dimension)],
             ['距离函数自检', check && check.ok ? `${check.identical} 个格点逐位相同` : '未通过，查询视图停用'],
         ]));
-        side.replaceChildren(info, shells, marks, groups, origin);
+        replaceSide(info, shells, marks, groups, origin);
     }
 
     /** 上一次点下去的地方不止一个节点时的候选表；没有就返回空数组，方便直接展开进 replaceChildren。 */
@@ -1623,7 +1623,7 @@ export function mountAtlas(container, source, options = {}) {
         if (!d.inField) {
             headBox.append(el(doc, 'div', 'wa-sub', '未进入双曲场'));
             headBox.append(el(doc, 'div', 'wa-note', REASON[d.reason] || '没有残差记录，或不在 River 网络的节点表里。'));
-            side.replaceChildren(headBox, ...candidates(f), fragments(d));
+            replaceSide(headBox, ...candidates(f), fragments(d));
             return;
         }
         const group = f.groups[d.group];
@@ -1665,7 +1665,7 @@ export function mountAtlas(container, source, options = {}) {
                 row.append(el(doc, 'span', 'wa-fade', item.name), el(doc, 'span', 'wa-num', fixed(f.radius[item.index], 3)));
             }, jump));
         }
-        side.replaceChildren(headBox, ...candidates(f), lines, fragments(d));
+        replaceSide(headBox, ...candidates(f), lines, fragments(d));
     }
 
     function fragments(d) {
@@ -1699,7 +1699,7 @@ export function mountAtlas(container, source, options = {}) {
             row.append(el(doc, 'span', 'wa-fade', item.name));
             if (item.index == null) row.append(el(doc, 'span', 'wa-num wa-dim', '未进场'));
         }, item => select('tag', { index: item.index, id: item.id }, { center: true })));
-        side.replaceChildren(headBox, ...candidates(f), text, tags);
+        replaceSide(headBox, ...candidates(f), text, tags);
     }
 
     function drawInset(target, f, q) {
@@ -1832,7 +1832,7 @@ export function mountAtlas(container, source, options = {}) {
         } else {
             out.append(el(doc, 'div', 'wa-note', '没有，两种排法的前几名相同。'));
         }
-        side.replaceChildren(headBox, projection, where, near, out, ...(state.messages ? [messagePicker()] : []));
+        replaceSide(headBox, projection, where, near, out, ...(state.messages ? [messagePicker()] : []));
         drawInset(inset, f, q);
     }
 
@@ -1880,23 +1880,32 @@ export function mountAtlas(container, source, options = {}) {
         return box;
     }
 
+    /** 右侧栏换内容都走这里。查询结果在显示时，点选节点只是重排同一页，滚动位置保持不动。 */
+    function replaceSide(...contents) {
+        const keepScroll = state.view === 'query' && Boolean(query());
+        const top = side.scrollTop;
+        side.toggleAttribute('data-query-results', keepScroll);
+        side.replaceChildren(...contents);
+        if (keepScroll) side.scrollTop = top;
+    }
+
     function renderSide() {
         setRelationPreview(null);
         const f = field();
-        if (!f) { side.replaceChildren(); return; }
+        if (!f) { replaceSide(); return; }
         if (state.view === 'query' && query()) { renderQuerySide(f, query()); return; }
         if (state.view === 'query' && (!state.selected || state.selected.kind !== state.kind)) {
             const hint = section('查询');
             hint.append(el(doc, 'div', 'wa-note', state.messages
                 ? '在全景图里点选一个节点再按“以此为查询”，或者在下面选一条对话消息。'
                 : '先在全景图里点选一个节点，再按“以此为查询”。'));
-            side.replaceChildren(hint, ...(state.messages ? [messagePicker()] : []));
+            replaceSide(hint, ...(state.messages ? [messagePicker()] : []));
             return;
         }
         if (!state.selected || state.selected.kind !== state.kind) { renderOverview(f); return; }
         const d = state.detail;
-        if (!d) { side.replaceChildren(el(doc, 'div', 'wa-note', '正在读取'), ...candidates(f)); return; }
-        if (d.failed) { side.replaceChildren(el(doc, 'div', 'wa-note', d.failed), ...candidates(f)); return; }
+        if (!d) { replaceSide(el(doc, 'div', 'wa-note', '正在读取'), ...candidates(f)); return; }
+        if (d.failed) { replaceSide(el(doc, 'div', 'wa-note', d.failed), ...candidates(f)); return; }
         if (d.kind === 'tag') renderTag(d, f); else renderChunk(d, f);
     }
 
