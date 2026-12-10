@@ -11,7 +11,8 @@ const { normalizeVcpServerUrl } = require('../utils/vcpServerRoutes');
 
 const CHANNEL = 'warped-field-atlas:get';
 const OPEN = 'warped-field-atlas:open';
-const ROUTE = /^\/(?:status|messages(?:\?q=[^&#\s]{0,600})?|field\/(?:tag|chunk)(?:\/node\/\d{1,15}|\/query\?(?:node=\d{1,15}|message=[A-Za-z0-9_-]{8,128}(?:&radius=0\.\d{1,4})?))?)$/;
+// 场、节点详情、查询可以带 scope=diary（不含只属于思维簇的节点）；不带就是快照里的全部节点。
+const ROUTE = /^\/(?:status|messages(?:\?q=[^&#\s]{0,600})?|field\/(?:tag|chunk)(?:(?:\/node\/\d{1,15})?(?:\?scope=diary)?|\/query\?(?:node=\d{1,15}|message=[A-Za-z0-9_-]{8,128}(?:&radius=0\.\d{1,4})?)(?:&scope=diary)?))$/;
 
 /** allowed(event)：这次请求是不是来自允许的页面（主窗口，或双曲场图自己的窗口）。 */
 function createHandler({ allowed, readSettings, fetchImpl = globalThis.fetch }) {

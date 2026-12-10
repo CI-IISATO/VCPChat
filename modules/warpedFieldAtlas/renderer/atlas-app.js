@@ -112,6 +112,7 @@ export function mountAtlas(container, source, options = {}) {
     const state = {
         kind: 'tag', view: 'panorama',
         fields: {},           // kind -> /field 的结果
+        clusters: false,      // 是否画出只属于思维簇的节点。默认不画（请求带 scope=diary），打开后是快照里的全部节点
         available: {},        // kind -> /status 里的条目
         selected: null,       // { kind, index, id, outside }
         detail: null,         // 当前选中节点的详情
@@ -190,6 +191,8 @@ export function mountAtlas(container, source, options = {}) {
 
     const field = () => state.fields[state.kind];
     const query = () => state.query[state.kind];
+    /** 场、节点详情、查询这三种请求按当前范围取：不画思维簇时带上 scope=diary。不认识这个参数的旧后端照常返回全部节点。 */
+    const scoped = route => (state.clusters ? route : `${route}${route.includes('?') ? '&' : '?'}scope=diary`);
 
     function showMessage(text) {
         message.textContent = text || '';
@@ -223,7 +226,10 @@ export function mountAtlas(container, source, options = {}) {
     async function loadField(kind) {
         if (state.fields[kind]) return state.fields[kind];
         showMessage('正在读取');
-        const data = await source.get(`/field/${kind}`);
+        const fields = state.fields;
+        const data = await source.get(scoped(`/field/${kind}`));
+        // 读取途中换了范围（setClusters 换掉了整张表）：这一份作废，按新范围重读。
+        if (fields !== state.fields) return loadField(kind);
         data.maxQuantile = 1;
         data.bins = [0, 0, 0, 0, 0, 0];
         data.radius.forEach(r => { data.bins[Math.min(5, Math.max(0, Math.floor((r - 0.35) / 0.05 + 1e-9)))]++; });
@@ -357,6 +363,29 @@ export function mountAtlas(container, source, options = {}) {
         schedule();
     }
 
+    /** 画不画只属于思维簇的节点。两种范围的节点和排布都不同，所以两个场都按新范围重新读取，选择、查询和展开一并作废，回到全景。 */
+    async function setClusters(shown) {
+        if (shown === state.clusters) return;
+        rememberSelection();
+        requestToken++;
+        holdSelection = null;
+        hover = null;
+        hoverGroup = null;
+        Object.assign(state, { clusters: shown, view: 'panorama', fields: {}, query: {}, focus: {}, window: {}, selected: null, detail: null, nearby: null });
+        searchList.hidden = true;
+        searchInput.value = '';
+        matches = [];
+        renderHead();
+        try {
+            await loadField(state.kind);
+        } catch (error) {
+            showMessage(error.message);
+        }
+        renderHead();
+        renderSide();
+        schedule();
+    }
+
     function switchView(view) {
         state.view = view;
         renderHead();
@@ -424,7 +453,7 @@ export function mountAtlas(container, source, options = {}) {
             schedule();
         }
         try {
-            const detail = await source.get(`/field/${kind}/node/${target.id}`);
+            const detail = await source.get(scoped(`/field/${kind}/node/${target.id}`));
             if (mine !== requestToken || disposed) return;
             holdSelection = null;
             state.detail = detail;
@@ -456,7 +485,7 @@ export function mountAtlas(container, source, options = {}) {
             : `/field/${kind}/query?node=${encodeURIComponent(target)}`;
         showMessage('正在计算');
         try {
-            const result = await source.get(route);
+            const result = await source.get(scoped(route));
             if (disposed) return;
             state.query[kind] = prepareQuery(result);
             state.window[kind] = null;
@@ -1762,6 +1791,18 @@ export function mountAtlas(container, source, options = {}) {
             marks.append(toggle);
         }
         if (state.kind === 'tag') marks.append(el(doc, 'div', 'wa-note', '点的大小分三档，入度分位越高越大。'));
+        // 思维簇：只属于思维簇的节点默认不画。后端没有报告这类节点（库里没有，或者后端版本较早）时不出现这一段。
+        let clusters = null;
+        if (f.clusterNodes > 0) {
+            clusters = section('思维簇');
+            const toggle = el(doc, 'button', 'wa-toggle');
+            toggle.type = 'button';
+            toggle.setAttribute('aria-pressed', String(state.clusters));
+            toggle.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16"><circle cx="5.5" cy="6" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="10.5" cy="6" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="8" cy="10.5" r="2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
+            toggle.append(el(doc, 'span', '', '画出思维簇的节点'), el(doc, 'span', 'wa-num', String(f.clusterNodes)));
+            toggle.addEventListener('click', () => setClusters(!state.clusters));
+            clusters.append(toggle);
+        }
         // 话题团：点一个就展开，再点一次收起。节点很密、分不清也点不中时用。
         const groups = section('话题团');
         groups.append(el(doc, 'div', 'wa-note', '点团名或外弧展开，再点一次收起。'));
@@ -1789,7 +1830,7 @@ export function mountAtlas(container, source, options = {}) {
             ['向量维数', String(f.snapshot.dimension)],
             ['距离函数自检', check && check.ok ? `${check.identical} 个格点逐位相同` : '未通过，查询视图停用'],
         ]));
-        replaceSide(info, shells, marks, groups, origin);
+        replaceSide(info, shells, marks, ...(clusters ? [clusters] : []), groups, origin);
     }
 
     /** 上一次点下去的地方不止一个节点时的候选表；没有就返回空数组，方便直接展开进 replaceChildren。 */
