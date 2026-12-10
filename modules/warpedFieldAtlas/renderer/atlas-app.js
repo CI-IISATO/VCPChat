@@ -1534,7 +1534,12 @@ export function mountAtlas(container, source, options = {}) {
     }
     /** 全景图里的三种拖动：左键照旧（点选，拖动平移），右键只平移，按住 Shift 的左键拉框放大。查询视图只有左键。 */
     function onDown(event) {
-        if (drag || !field()) return;
+        if (!field()) return;
+        if (drag) {
+            // 拖动途中再按别的键不另起一次拖动；上一次拖动没有收到松开（除这个键以外没有键按着）就先收掉。
+            if (event.buttons !== (event.button === 2 ? 2 : 1)) return;
+            clearDrag();
+        }
         const panorama = state.view === 'panorama';
         if (event.button !== 0 && !(panorama && event.button === 2)) return;
         const mode = event.button === 2 ? 'pan' : panorama && event.shiftKey ? 'box' : 'normal';
@@ -1564,6 +1569,8 @@ export function mountAtlas(container, source, options = {}) {
     }
     function onMove(event) {
         const [x, y] = point(event);
+        // 没有键按着却还记着拖动：松开那一下没有收到，就此收掉。
+        if (drag && !event.buttons) clearDrag();
         if (!drag) { trackHover(x, y); return; }
         if (event.pointerId !== drag.id || drag.mode === 'cancelled') return;
         if (drag.mode === 'box') {
@@ -2189,7 +2196,8 @@ export function mountAtlas(container, source, options = {}) {
     // 全景图里右键用来平移，不弹出菜单。
     canvas.addEventListener('contextmenu', event => { if (state.view === 'panorama') event.preventDefault(); });
     canvas.addEventListener('pointercancel', clearDrag);
-    canvas.addEventListener('lostpointercapture', clearDrag);
+    // 指针捕获丢了而键还按着时，拖动照旧（指针还在图上，事件照常到）；键已经松开才收场。
+    canvas.addEventListener('lostpointercapture', event => { if (!event.buttons) clearDrag(); });
     win.addEventListener('blur', clearDrag);
     canvas.addEventListener('pointerleave', dropHover);
     canvas.addEventListener('wheel', onWheel, { passive: false });
