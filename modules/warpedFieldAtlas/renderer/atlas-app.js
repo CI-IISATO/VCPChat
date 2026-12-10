@@ -294,7 +294,7 @@ export function mountAtlas(container, source, options = {}) {
     async function switchKind(kind, keepSelection = false) {
         if (kind === state.kind && state.fields[kind]) return;
         // 换场时还没回来的节点详情作废，不让它落到另一个场里。
-        if (!keepSelection) requestToken++;
+        if (!keepSelection) { rememberSelection(); requestToken++; }
         if (state.available[kind] && !state.available[kind].available) {
             state.kind = kind;
             if (!keepSelection) { holdSelection = null; state.selected = null; state.detail = null; state.nearby = null; }
@@ -333,12 +333,47 @@ export function mountAtlas(container, source, options = {}) {
     let holdSelection = null;
     const shownSelection = () => (holdSelection ? holdSelection.selected : state.selected);
 
-    async function select(kind, target, { center = false, nearby = null, keepNearby = false } = {}) {
+    // 每个场各记最近离开的几个节点：改选别的节点、点空白取消选择或者换场以后，右侧栏顶上有一行可以回到上一个。
+    const recent = { tag: [], chunk: [] };
+    function rememberSelection() {
+        const s = state.selected;
+        if (!s) return;
+        const f = state.fields[s.kind];
+        const label = f?.labels[s.index] ?? state.detail?.name ?? f?.outside?.find(row => row.id === s.id)?.name ?? `${KIND_NAME[s.kind]} #${s.id}`;
+        recent[s.kind] = [{ id: s.id, label }, ...recent[s.kind].filter(row => row.id !== s.id)].slice(0, 12);
+    }
+    /** 回到上一个节点：只在它不在画面里时移动镜头或夹角范围，不改倍率，也不发起查询。 */
+    function restorePrevious() {
+        const kind = state.kind;
+        const f = field();
+        const previous = f ? recent[kind].shift() : null;
+        if (!previous) return;
+        const i = f.ids.indexOf(previous.id);
+        if (i >= 0 && state.view === 'panorama') {
+            const cam = camera();
+            const x = cam.x + f.wx[i] * cam.scale;
+            const y = cam.y + f.wy[i] * cam.scale;
+            if (x < 0 || x > size.width || y < 0 || y > size.height) centerOn(i);
+        } else if (i >= 0 && state.view === 'query' && query()) {
+            const theta = query().theta[i];
+            const [left, right] = queryWindow();
+            if (Number.isFinite(theta) && (theta < left || theta > right)) {
+                const span = right - left;
+                const from = Math.max(0, Math.min(180 - span, theta - span / 2));
+                state.window[kind] = [from, from + span];
+            }
+        }
+        select(kind, { id: previous.id, index: i < 0 ? null : i }, { restoring: true });
+    }
+
+    async function select(kind, target, { center = false, nearby = null, keepNearby = false, restoring = false } = {}) {
         const mine = ++requestToken;
         const previous = shownSelection();
         const keepDetail = previous?.kind === kind && Boolean(state.detail) && !state.detail.failed;
+        if (!restoring && (state.selected?.id !== target.id || state.selected?.kind !== kind)) rememberSelection();
         if (kind !== state.kind) await switchKind(kind, true);
         if (mine !== requestToken || disposed) return;
+        recent[kind] = recent[kind].filter(row => row.id !== target.id);
         if (!keepNearby) state.nearby = nearby;
         state.selected = { kind, index: target.index ?? null, id: target.id, outside: target.index == null };
         holdSelection = { selected: keepDetail ? previous : null };
@@ -362,6 +397,7 @@ export function mountAtlas(container, source, options = {}) {
     }
 
     function clearSelection() {
+        rememberSelection();
         requestToken++;
         holdSelection = null;
         state.selected = null;
@@ -1897,11 +1933,28 @@ export function mountAtlas(container, source, options = {}) {
         return box;
     }
 
+    /** 右侧栏顶上“回到上一个节点”的那一行；这个场里没有离开过的节点就没有。 */
+    function recoveryRow() {
+        const previous = recent[state.kind][0];
+        if (!previous || !field()) return null;
+        const row = el(doc, 'div', 'wa-recover');
+        const back = el(doc, 'button', 'wa-recover-btn');
+        back.type = 'button';
+        back.innerHTML = '<svg class="wa-recover-ico" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
+        back.append(el(doc, 'span', 'wa-recover-tag', shownSelection() ? '上一节点' : '恢复选中'),
+            el(doc, 'span', 'wa-fade wa-recover-name', previous.label));
+        back.addEventListener('click', restorePrevious);
+        row.append(back);
+        return row;
+    }
+
     /** 右侧栏换内容都走这里。查询结果在显示时，点选节点只是重排同一页，滚动位置保持不动。 */
     function replaceSide(...contents) {
         const keepScroll = state.view === 'query' && Boolean(query());
         const top = side.scrollTop;
         side.toggleAttribute('data-query-results', keepScroll);
+        const recovery = recoveryRow();
+        if (recovery) contents.unshift(recovery);
         side.replaceChildren(...contents);
         if (keepScroll) side.scrollTop = top;
     }
